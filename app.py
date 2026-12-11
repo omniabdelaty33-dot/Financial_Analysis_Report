@@ -1,8 +1,9 @@
-
 import streamlit as st
 import pandas as pd
 import numpy as np
 import plotly.express as px
+import requests
+import yfinance as yf
 from io import BytesIO
 
 from data_loader import load_company_data, clean_financial_data
@@ -20,11 +21,64 @@ st.title("Multi-Company Financial Analysis")
 st.write("Financial Statements, Ratios and Cash Budget Forecast")
 
 
-ticker = st.text_input(
-    "Enter Company Ticker",
-    value="AAPL"
-).strip().upper()
+# --------------------------- Company search ---------------------------
 
+def _parse_quotes(quotes):
+    """Keep only listed companies (equities) that have a symbol and a name."""
+    results, seen = [], set()
+    for q in quotes:
+        if q.get("quoteType") != "EQUITY":
+            continue
+        symbol = q.get("symbol")
+        name = q.get("longname") or q.get("shortname")
+        if not symbol or not name or symbol in seen:
+            continue
+        seen.add(symbol)
+        results.append({
+            "symbol": symbol,
+            "name": name,
+            "exchange": q.get("exchDisp") or q.get("exchange") or ""
+        })
+    return results
+
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def search_companies(query, max_results=10):
+    """Search Yahoo Finance by company name. Returns a list of dicts
+    (symbol, name, exchange). Raises RuntimeError if the search service
+    cannot be reached, so failures are never cached as 'no results'."""
+    query = query.strip()
+    if len(query) < 2:
+        return []
+
+    errors = []
+
+    # 1) yfinance built-in search (newer versions)
+    try:
+        quotes = yf.Search(query, max_results=max_results, news_count=0).quotes
+        results = _parse_quotes(quotes)
+        if results:
+            return results
+    except Exception as exc:
+        errors.append(exc)
+
+    # 2) Fallback: Yahoo's public search endpoint
+    try:
+        response = requests.get(
+            "https://query2.finance.yahoo.com/v1/finance/search",
+            params={"q": query, "quotesCount": max_results, "newsCount": 0},
+            headers={"User-Agent": "Mozilla/5.0"},
+            timeout=10
+        )
+        response.raise_for_status()
+        return _parse_quotes(response.json().get("quotes", []))
+    except Exception as exc:
+        errors.append(exc)
+
+    raise RuntimeError(f"Company search is unavailable: {errors[-1]}")
+
+
+# --------------------------- Helpers ---------------------------
 
 def get_latest_metric(df, possible_names):
 
@@ -62,10 +116,52 @@ def create_excel_report(
     return output
 
 
-if st.button("Analyze Company", type="primary"):
+# --------------------------- Company selection ---------------------------
+
+with st.form("search_form"):
+    company_query = st.text_input(
+        "Search company by name",
+        placeholder="e.g. Apple, Microsoft, Nvidia, Commercial International Bank"
+    )
+    searched = st.form_submit_button("Search")
+
+if searched:
+    try:
+        with st.spinner("Searching companies..."):
+            st.session_state["company_results"] = search_companies(company_query)
+        st.session_state["company_search_empty"] = (
+            len(st.session_state["company_results"]) == 0
+        )
+    except Exception as e:
+        st.session_state["company_results"] = []
+        st.session_state["company_search_empty"] = False
+        st.error(str(e))
+
+results = st.session_state.get("company_results", [])
+ticker = ""
+
+if results:
+    index = st.selectbox(
+        "Select the company",
+        range(len(results)),
+        format_func=lambda i: (
+            f"{results[i]['name']} ({results[i]['symbol']})"
+            + (f" — {results[i]['exchange']}" if results[i]["exchange"] else "")
+        )
+    )
+    ticker = results[index]["symbol"]
+elif st.session_state.get("company_search_empty"):
+    st.warning(
+        "No companies found. Try the full company name or a different spelling."
+    )
+
+
+# --------------------------- Analysis ---------------------------
+
+if st.button("Analyze Company", type="primary", disabled=not ticker):
 
     if not ticker:
-        st.error("Please enter a company ticker.")
+        st.error("Please search for a company and select it first.")
 
     else:
 
